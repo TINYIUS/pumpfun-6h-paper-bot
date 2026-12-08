@@ -12,13 +12,19 @@
 //    to dump) lose heavily. On dev this one filter is the difference between +0.13
 //    SOL and -0.91 SOL, and it holds across maxAge 3/6 and several exit settings.
 //  - Fixed take-profits cap the fat tail. The winners that pay for the losers are
-//    the coins that keep running: no fixed TP, a trailing stop that arms at +50%
-//    and exits on an 8% pullback from the peak, a -30% stop, and a 300-slot hold
-//    limit. On dev this turns the same entries from -0.10 SOL (TP +30% / SL -20%,
+//    the coins that keep running: at +50% half the position is sold and banked,
+//    and the remainder rides a tighter 5% trailing stop from its post-partial
+//    peak, with a +10% profit floor and a 120-slot cap, so a winner that
+//    reverses still pays. Below that, a -30% stop and a 300-slot hold limit.
+//    On dev this turns the same entries from -0.10 SOL (TP +30% / SL -20%,
 //    hold 10) to +0.13 SOL, positive in both halves of the window, max drawdown
 //    ~1.3%.
 //  - One add into strength: a second 0.1 SOL tranche when the price is +20% above
 //    the first buy's decision price. It roughly doubles the best coin's payoff.
+//  - Partial take-profit: at +50% over cost, half the tokens are sold and the
+//    proceeds banked; the rest keeps riding with a tighter 5% trailing stop,
+//    a +10% profit floor and a 120-slot cap, and no further adds go into a
+//    half-banked position. A winner that reverses still pays, a runner still runs.
 //  - Size is capped by the harness anyway: 1% of a young curve's real SOL reserve
 //    is usually below the 0.1 SOL stake, so the stake is effectively the cap.
 //  - Creator selling early does NOT predict failure (dev-sold coins run slightly
@@ -83,11 +89,24 @@ export interface Params {
   skipDevSold: boolean;
   /** Slippage allowed on buys (bps). */
   buySlippageBps: number;
-  /** First take-profit: sell tp1PartBps of the position once it is worth tp1Bps over its cost. Off by default. */
-  tp1Bps: number;
-  tp1PartBps: number;
-  /** After the first take-profit, the rest stops out at this much under its cost (bps). */
-  slAfterTp1Bps: number;
+  /** First partial take-profit: once the position is worth this much over its cost (bps), sell partialPartBps of it and ride the rest on a tighter trail. */
+  partialArmBps: number;
+  /** Share of the tokens the first partial sells (bps of the position). */
+  partialPartBps: number;
+  /** Slots a position must be held before the first partial may fire. */
+  partialMinHoldSlots: number;
+  /** After the partial, the remainder exits on a pullback of this much (bps) from its post-partial peak. */
+  partialTrailBps: number;
+  /** After the partial, the remainder exits if its value falls back to this much over its remainder cost (bps): a profit floor. */
+  partialFloorBps: number;
+  /** After the partial, the remainder must exit within this many slots. */
+  partialMaxHoldSlots: number;
+  /** Smallest remainder value (lamports) worth keeping after the partial; below it, sell everything instead. */
+  partialMinRemainderLamports: number;
+  /** Slots after the partial before its tighter trail may fire. */
+  partialCooldownSlots: number;
+  /** Recent net flow (lamports) the tape must show for the partial to fire; a dumping tape holds instead. */
+  partialMinNetFlowLamports: number;
   /** Exit when the position is worth this much over its cost (bps). Off by default: the trail does the work. */
   tpBps: number;
   /** Exit when it is worth this much under its cost (bps). */
@@ -151,9 +170,15 @@ export const DEFAULT_PARAMS: Params = {
   minRecentBuyers: 0,
   skipDevSold: true,
   buySlippageBps: 10_000,
-  tp1Bps: 1_000_000,
-  tp1PartBps: 5_000,
-  slAfterTp1Bps: 0,
+  partialArmBps: 5000,
+  partialPartBps: 5000,
+  partialMinHoldSlots: 1,
+  partialTrailBps: 500,
+  partialFloorBps: 1000,
+  partialMaxHoldSlots: 120,
+  partialMinRemainderLamports: 5_000_000,
+  partialCooldownSlots: 2,
+  partialMinNetFlowLamports: 0,
   tpBps: 1_000_000,
   slBps: 3000,
   trailArmBps: 5000,
@@ -217,7 +242,20 @@ interface Held {
   txPaid: bigint;
   best: bigint;
   devSoldAtOpen: boolean;
-  tookTp1: boolean;
+  /** A first partial take-profit has been taken on this position. */
+  partialTaken: boolean;
+  /** Slot the partial was decided on. */
+  partialSlot: number;
+  /** Best remainder value seen since the partial (lamports, net of one tx fee). */
+  partialPeak: bigint;
+  /** Tokens sold by the partial. */
+  partialSoldTokens: bigint;
+  /** Lamports the partial sale was worth at decision time, net of its tx fee. */
+  partialLockedLamports: bigint;
+  /** Cost basis of the tokens left after the partial (lamports). */
+  remBasis: bigint;
+  /** txPaid at the moment the partial was decided, so later fees price the remainder. */
+  txPaidAtPartial: bigint;
 }
 
 /** What selling `tokens` against (vq, vt) would pay after curve fees. */
@@ -225,6 +263,93 @@ function sellValue(tokens: bigint, vq: bigint, vt: bigint): bigint {
   if (tokens <= 0n || vt <= 0n) return 0n;
   const q = (tokens * vq) / (vt + tokens);
   return q - (q * FEE_BPS + BPS - 1n) / BPS;
+}
+
+/** Tokens the first partial sells: partBps of the position, kept strictly inside it. */
+function partialTokenSplit(tokens: bigint, partBps: number): bigint {
+  if (tokens <= 1n) return 0n;
+  const part = (tokens * BigInt(partBps)) / BPS;
+  if (part <= 0n) return 0n;
+  if (part >= tokens) return tokens - 1n;
+  return part;
+}
+
+/** What the tokens left after the partial would be worth now, net of one tx fee. */
+function partialRemainderValue(tokens: bigint, part: bigint, vq: bigint, vt: bigint, tx: bigint): bigint {
+  const left = tokens - part;
+  if (left <= 0n) return 0n;
+  const value = sellValue(left, vq, vt) - tx;
+  return value > 0n ? value : 0n;
+}
+
+/** Cost basis of the tokens left after the partial, split pro-rata from the full basis. */
+function remainderBasis(fullBasis: bigint, tokensBefore: bigint, tokensLeft: bigint): bigint {
+  if (tokensBefore <= 0n || tokensLeft <= 0n) return 0n;
+  return (fullBasis * tokensLeft) / tokensBefore;
+}
+
+/** True once the position is worth at least armBps over its cost. */
+function partialIsArmed(value: bigint, basis: bigint, armBps: number): boolean {
+  if (basis <= 0n) return false;
+  return value * BPS >= basis * (BPS + BigInt(armBps));
+}
+
+/** True once the position has been held long enough for a partial. */
+function partialHoldReady(openedSlot: number, slot: number, minHoldSlots: number): boolean {
+  return slot - openedSlot >= minHoldSlots;
+}
+
+/** True when the recent tape is not dumping into the partial. */
+function partialFlowOk(netFlow: bigint, minNetFlowLamports: number): boolean {
+  return netFlow >= BigInt(minNetFlowLamports);
+}
+
+/** Floor the remainder must stay above once the partial is taken, as a value. */
+function partialFloorValue(remBasis: bigint, floorBps: number): bigint {
+  return (remBasis * (BPS + BigInt(floorBps))) / BPS;
+}
+
+/** True when the remainder has fallen back to its profit floor. */
+function remainderFloorHit(value: bigint, remBasis: bigint, floorBps: number): boolean {
+  if (remBasis <= 0n) return false;
+  return value <= partialFloorValue(remBasis, floorBps);
+}
+
+/** True when the remainder has pulled back trailBps from its post-partial peak. */
+function remainderTrailHit(peak: bigint, value: bigint, trailBps: number): boolean {
+  if (peak <= 0n) return false;
+  return value * BPS <= peak * (BPS - BigInt(trailBps));
+}
+
+/** True once the cooldown after the partial has passed and the tighter trail may fire. */
+function partialCooldownDone(partialSlot: number, slot: number, cooldownSlots: number): boolean {
+  return slot - partialSlot >= cooldownSlots;
+}
+
+/** True when the remainder has been held too long after the partial. */
+function remainderHoldExpired(partialSlot: number, slot: number, maxHoldSlots: number): boolean {
+  return slot - partialSlot >= maxHoldSlots;
+}
+
+/** Record a partial take on the held position and re-base it on the tokens left. */
+function recordPartialTake(
+  h: Held,
+  slot: number,
+  soldTokens: bigint,
+  lockedLamports: bigint,
+  tokensBefore: bigint,
+  tokensLeft: bigint,
+  fullBasis: bigint,
+  remainderValue: bigint,
+): void {
+  h.partialTaken = true;
+  h.partialSlot = slot;
+  h.partialSoldTokens = soldTokens;
+  h.partialLockedLamports = lockedLamports;
+  h.remBasis = remainderBasis(fullBasis, tokensBefore, tokensLeft);
+  h.txPaidAtPartial = h.txPaid;
+  h.partialPeak = remainderValue;
+  h.best = 0n;
 }
 
 export function createStrategy(params: Params = DEFAULT_PARAMS): Bot {
@@ -398,7 +523,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Bot {
         const h = held.get(f.mint);
         if (f.status !== 'rejected' && h !== undefined) h.txPaid += BigInt(f.tx_fee_lamports);
         if (f.side === 'buy' && f.status === 'filled' && h === undefined) {
-          held.set(f.mint, { openedSlot: f.slot, txPaid: BigInt(f.tx_fee_lamports), best: 0n, devSoldAtOpen: coins.get(f.mint)?.devSold ?? false, tookTp1: false });
+          held.set(f.mint, { openedSlot: f.slot, txPaid: BigInt(f.tx_fee_lamports), best: 0n, devSoldAtOpen: coins.get(f.mint)?.devSold ?? false, partialTaken: false, partialSlot: 0, partialPeak: 0n, partialSoldTokens: 0n, partialLockedLamports: 0n, remBasis: 0n, txPaidAtPartial: 0n });
         }
       }
       for (const mint of [...selling]) if (!hasPendingSell(state, mint)) selling.delete(mint);
@@ -414,7 +539,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Bot {
         const c = coins.get(mint);
         let h = held.get(mint);
         if (h === undefined) {
-          h = { openedSlot: state.slot, txPaid: tx, best: 0n, devSoldAtOpen: c?.devSold ?? false, tookTp1: false };
+          h = { openedSlot: state.slot, txPaid: tx, best: 0n, devSoldAtOpen: c?.devSold ?? false, partialTaken: false, partialSlot: 0, partialPeak: 0n, partialSoldTokens: 0n, partialLockedLamports: 0n, remBasis: 0n, txPaidAtPartial: 0n };
           held.set(mint, h);
         }
         let mk = marks.get(mint);
@@ -424,24 +549,42 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Bot {
           mk = { vq: cv.virtual_quote_reserves, vt: cv.virtual_token_reserves };
         }
         const value = sellValue(pos.token_amount, mk.vq, mk.vt) - tx;
-        const basis = pos.cost_lamports + h.txPaid;
+        const fullBasis = pos.cost_lamports + h.txPaid;
+        const basis = h.partialTaken ? h.remBasis + (h.txPaid - h.txPaidAtPartial) : fullBasis;
         if (value > h.best) h.best = value;
         let exit = false;
-        if (basis > 0n) {
-          if (!h.tookTp1 && value * BPS >= basis * (BPS + BigInt(P.tp1Bps))) {
-            const part = (pos.token_amount * BigInt(P.tp1PartBps)) / BPS;
+        const heldTooLong = state.slot - h.openedSlot >= P.maxHold;
+        const devDumped = c !== undefined && P.exitOnDevSell && c.devSold && !h.devSoldAtOpen;
+        if (heldTooLong || devDumped) exit = true;
+        if (!exit && !h.partialTaken && basis > 0n && !hasPendingBuy(state, mint)) {
+          const armed = partialIsArmed(value, basis, P.partialArmBps);
+          const heldEnough = partialHoldReady(h.openedSlot, state.slot, P.partialMinHoldSlots);
+          const tapeCalm = c === undefined || partialFlowOk(flow(c, state.slot).net, P.partialMinNetFlowLamports);
+          if (armed && heldEnough && tapeCalm) {
+            const part = partialTokenSplit(pos.token_amount, P.partialPartBps);
             if (part > 0n && part < pos.token_amount) {
-              orders.push({ side: 'sell', mint, token_amount: part, max_slippage_bps: 10_000 });
-              selling.add(mint);
-              h.tookTp1 = true;
-              h.best = 0n;
-              if (c !== undefined) c.done = true;
-              continue;
+              const left = pos.token_amount - part;
+              const leftValue = partialRemainderValue(pos.token_amount, part, mk.vq, mk.vt, tx);
+              if (leftValue >= BigInt(P.partialMinRemainderLamports)) {
+                const locked = sellValue(part, mk.vq, mk.vt) - tx;
+                orders.push(...sellOrders(mint, part, k, cap - orders.length));
+                selling.add(mint);
+                recordPartialTake(h, state.slot, part, locked > 0n ? locked : 0n, pos.token_amount, left, fullBasis, leftValue);
+                continue;
+              }
+              exit = true;
             }
           }
+        }
+        if (!exit && h.partialTaken && basis > 0n) {
+          if (value > h.partialPeak) h.partialPeak = value;
+          if (remainderFloorHit(value, basis, P.partialFloorBps)) exit = true;
+          if (!exit && partialCooldownDone(h.partialSlot, state.slot, P.partialCooldownSlots) && remainderTrailHit(h.partialPeak, value, P.partialTrailBps)) exit = true;
+          if (!exit && remainderHoldExpired(h.partialSlot, state.slot, P.partialMaxHoldSlots)) exit = true;
+        }
+        if (!exit && basis > 0n && !h.partialTaken) {
           if (value * BPS >= basis * (BPS + BigInt(P.tpBps))) exit = true;
-          const sl = h.tookTp1 ? BigInt(P.slAfterTp1Bps) : BigInt(P.slBps);
-          if (value * BPS <= basis * (BPS - sl)) exit = true;
+          if (value * BPS <= basis * (BPS - BigInt(P.slBps))) exit = true;
           if (h.best * BPS >= basis * (BPS + BigInt(P.trailArmBps)) && value * BPS <= h.best * (BPS - BigInt(P.trailBps))) exit = true;
         }
         if (state.slot - h.openedSlot >= P.maxHold) exit = true;
@@ -488,6 +631,8 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Bot {
         if (isAdd) {
           if (c.buysSent > P.maxAdds) continue;
           if (!state.positions.has(c.mint) || selling.has(c.mint) || hasPendingBuy(state, c.mint)) continue;
+          const heldHere = held.get(c.mint);
+          if (heldHere !== undefined && heldHere.partialTaken) continue;
         } else if (open >= state.hello.caps.max_open_positions) continue;
         const curve = state.curves.get(c.mint);
         if (curve === undefined || curve.complete) continue;
